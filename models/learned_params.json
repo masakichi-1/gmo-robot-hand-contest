@@ -1,0 +1,74 @@
+{
+  "pinch_close_max": 750,
+  "squeeze_delta": 60,
+  "success_rate": 1.0,
+  "trials": 6,
+  "ranking": [
+    {
+      "pinch_close_max": 750,
+      "squeeze_delta": 60,
+      "rate": 1.0,
+      "n": 6
+    },
+    {
+      "pinch_close_max": 850,
+      "squeeze_delta": 60,
+      "rate": 1.0,
+      "n": 5
+    },
+    {
+      "pinch_close_max": 750,
+      "squeeze_delta": 20,
+      "rate": 0.857,
+      "n": 7
+    },
+    {
+      "pinch_close_max": 900,
+      "squeeze_delta": 20,
+      "rate": 0.778,
+      "n": 9
+    },
+    {
+      "pinch_close_max": 850,
+      "squeeze_delta": 40,
+      "rate": 0.75,
+      "n": 12
+    },
+    {
+      "pinch_close_max": 750,
+      "squeeze_delta": 40,
+      "rate": 0.571,
+      "n": 7
+    },
+    {
+      "pinch_close_max": 800,
+      "squeeze_delta": 20,
+      "rate": 0.556,
+      "n": 9
+    },
+    {
+      "pinch_close_max": 850,
+      "squeeze_delta": 20,
+      "rate": 0.333,
+      "n": 6
+    },
+    {
+      "pinch_close_max": 900,
+      "squeeze_delta": 90,
+      "rate": 0.286,
+      "n": 7
+    },
+    {
+      "pinch_close_max": 750,
+      "squeeze_delta": 90,
+      "rate": 0.167,
+      "n": 6
+    },
+    {
+      "pinch_close_max": 850,
+      "squeeze_delta": 90,
+      "rate": 0.143,
+      "n": 7
+    }
+  ]
+}
