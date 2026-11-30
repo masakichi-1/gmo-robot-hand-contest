@@ -8,8 +8,12 @@
   await ctx.get_finger_positions(slave_id)
   await ctx.get_touch_sensor_status(slave_id)
   await sdk.close_device_handler(ctx)
-指の並び: [Thumb, ThumbAux, Index, Middle, Ring, Pinky]
+指位置の並び (6要素): [Thumb, ThumbAux, Index, Middle, Ring, Pinky]
+触覚の並び (5要素, ThumbAuxなし): [Thumb, Index, Middle, Ring, Pinky]
+  公式SDK・ROS定義とも5指分 (2026-11-30 GitHub精査で確認)。
+  位置の6要素と zip すると index に Middle のデータが入るので分離する。
 触覚: TouchFingerItem.normal_force1..3 / self_proximity1..2 / mutual_proximity
+  近接は公式例が使う self_proximity1 を優先する。
 
 sim=True のときは実機なしで同じインターフェースを返す。
 シミュレーション側は「豆の大きさに応じた接触」を再現し、
@@ -31,6 +35,8 @@ from bean_physics import (
 from config import HandConfig
 
 FINGERS = ("thumb", "thumb_aux", "index", "middle", "ring", "pinky")
+# 触覚は5指分のみ (ThumbAuxには触覚センサがない)
+TOUCH_FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 THUMB, THUMB_AUX, INDEX = 0, 1, 2
 
 
@@ -99,6 +105,63 @@ class Revo2Hand:
         if not devices:
             raise RuntimeError("Revo2 Touch が見つからない。配線/電源/ポートを確認。")
         self._ctx = await sdk.init_from_detected(devices[0])
+        await self._init_official()
+
+    async def _call(self, obj, name, *args):
+        """SDKの同期/非同期どちらのバインディングでも呼べるようにする。"""
+        fn = getattr(obj, name, None)
+        if fn is None:
+            return None
+        out = fn(*args)
+        if asyncio.iscoroutine(out):
+            out = await out
+        return out
+
+    async def _init_official(self) -> None:
+        """公式手順の初期化 (2026-11-30 GitHub精査で追加)。
+
+        1. 指の単位モードを Normalized (0〜1000) に明示設定する。
+           Physical のままだと位置指定の前提が崩れる。
+        2. 触覚バリアントを判別する (容量式/圧力式でAPIが全く違う)。
+        3. 触覚センサを有効化する (5指分ビット 0x1F) 並びに有効確認。
+        SDKの版差で存在しないAPIは警告に留め、接続自体は継続する。
+        """
+        self.init_warnings: list[str] = []
+        sid = self.cfg.slave_id
+        ctx, sdk = self._ctx, self._sdk
+        # 1. 単位モード
+        try:
+            mode = getattr(getattr(sdk, "FingerUnitMode", None), "Normalized", None)
+            if mode is not None:
+                await self._call(ctx, "set_finger_unit_mode", sid, mode)
+            else:
+                self.init_warnings.append("FingerUnitMode.Normalized がSDKにない")
+        except Exception as e:  # noqa: BLE001
+            self.init_warnings.append(f"set_finger_unit_mode 失敗: {e}")
+        # 2. 触覚バリアント判別
+        self.touch_variant = self.cfg.touch_variant
+        if self.touch_variant == "auto":
+            self.touch_variant = "unknown"
+            try:
+                info = await self._call(ctx, "get_device_info", sid)
+                if info is not None:
+                    if callable(getattr(info, "uses_revo2_touch_api", None)) and info.uses_revo2_touch_api():
+                        self.touch_variant = "capacitive"
+                    elif callable(getattr(info, "uses_pressure_touch_api", None)) and info.uses_pressure_touch_api():
+                        self.touch_variant = "pressure"
+            except Exception as e:  # noqa: BLE001
+                self.init_warnings.append(f"触覚バリアント判別 失敗: {e}")
+        # 3. 触覚有効化 (容量式は 0x1F。圧力式は setup ビットが異なるため
+        #    判別できた場合のみ公式マスクを使う)
+        try:
+            mask = 0x3F if self.touch_variant == "pressure" else 0x1F
+            await self._call(ctx, "touch_sensor_setup", sid, mask)
+            await asyncio.sleep(0.5)
+            enabled = await self._call(ctx, "get_touch_sensor_enabled", sid)
+            if enabled is not None and not enabled:
+                self.init_warnings.append("触覚センサが有効になっていない")
+        except Exception as e:  # noqa: BLE001
+            self.init_warnings.append(f"touch_sensor_setup 失敗: {e}")
 
     async def close(self) -> None:
         if self.sim or self._ctx is None:
@@ -190,17 +253,21 @@ class Revo2Hand:
             self._prev_touch = cur
             return out
         raw = await self._ctx.get_touch_sensor_status(self.cfg.slave_id)
-        # 実機の返り値は指ごとの TouchFingerItem 相当。属性が無い場合は0扱い。
-        force, prox = {}, {}
+        # 実機の返り値は5指分の TouchFingerItem (ThumbAuxなし)。
+        # 位置の6要素と並びが違うので TOUCH_FINGERS で受ける。
+        # 属性が無い場合は0扱い。thumb_aux は触覚なしとして0で埋める。
+        force = {name: 0 for name in FINGERS}
+        prox = {name: 0 for name in FINGERS}
         items = raw if isinstance(raw, (list, tuple)) else getattr(raw, "fingers", [])
-        for name, item in zip(FINGERS, items):
+        for name, item in zip(TOUCH_FINGERS, items):
             force[name] = sum(
                 getattr(item, f"normal_force{i}", 0) or 0 for i in (1, 2, 3)
             )
-            prox[name] = getattr(item, "mutual_proximity", 0) or 0
-        for name in FINGERS:
-            force.setdefault(name, 0)
-            prox.setdefault(name, 0)
+            # 近接は公式例が使う self_proximity1 優先 (無ければ mutual)
+            if hasattr(item, "self_proximity1"):
+                prox[name] = getattr(item, "self_proximity1", 0) or 0
+            else:
+                prox[name] = getattr(item, "mutual_proximity", 0) or 0
         return TouchReading(force, prox)
 
     def _sim_touch(self) -> TouchReading:
@@ -247,7 +314,9 @@ class Revo2Hand:
 
     # ---------- 豆つまみ専用 ----------
     # 物理定数 (sim の現実寄せ)。豆の質量は bean_physics.BeanBody が決める
-    FORCE_UNIT_N = 0.01           # 触覚の生値1単位 = 0.01N とみなす
+    FORCE_UNIT_N = 0.01           # 触覚の生値1単位 = 0.01N とみなす (仮定。
+                                  # 公式に換算根拠なし: 容量式の生値は無単位
+                                  # カウント。実機キャリブレーション必須)
     GRAVITY = 9.81
 
     def friction_mu(self) -> float:

@@ -11,9 +11,14 @@ from dataclasses import dataclass, field
 @dataclass
 class HandConfig:
     # BrainCo Revo2 Touch / bc-stark-sdk
-    slave_id: int = 0x7F          # 右手のデフォルト (XTR: 127)
-    protocol: str = "auto"        # auto / CanFd / Can / Modbus
-    port: str | None = None       # 例: "/dev/ttyUSB0" (Modbus時)
+    slave_id: int = 0x7F          # 右手 (左手は 0x7E)
+    # 接続は Modbus RTU (RS-485) が既定。公式統合 (Unitree の
+    # brainco_hand_service / BrainCo の G1組付け・ROS2ノード) は全て
+    # Modbus 実装で、CAN FD は未実装スタブだった (2026-11-30 GitHub精査)
+    protocol: str = "Modbus"      # Modbus / CanFd / Can / auto
+    port: str | None = "/dev/ttyUSB1"  # 右手。左手は "/dev/ttyUSB0" (CALIBRATION)
+    baudrate: int = 460800        # Modbus RTU の公式デフォルト
+    touch_variant: str = "auto"   # auto / capacitive / pressure / array (実機で判別)
     # 指位置は SDK 統一レンジ 0(開)〜1000(閉), 並びは
     # [Thumb, ThumbAux, Index, Middle, Ring, Pinky]
     open_pose: tuple = (0, 0, 0, 0, 0, 0)
