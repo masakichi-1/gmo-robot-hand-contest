@@ -48,6 +48,9 @@ class HandConfig:
     # 指で直接つまむ場合の潰し閾値。道具モードでは tool_controller の
     # crush_threshold が優先される (道具ごとに値が違うのが正)
     touch_crush_threshold: int = 450
+    # モータ電流の潰し判定 (MotorStatus.currents, -1000〜1000, CALIBRATION)。
+    # 保護電流の公式例が500〜600なので、それより上に置く
+    motor_crush_current: int = 850
 
 
 @dataclass

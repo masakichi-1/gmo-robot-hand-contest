@@ -12,6 +12,12 @@ G1-D 前提 (公開仕様で確認):
 
   ※ 関節インデックスは G1 (29DOF) の公開レイアウトに基づく。
     G1-D 実機の lowstate を1回読んで、動かす関節が一致するか必ず確認すること。
+    (2026-11-30: 外部実機コード unitree-g1d-grasp の JOINT_TO_INDEX と
+     左15〜21/右22〜28 が完全一致し、傍証あり)
+
+IK用モデルは G1-D 専用URDF (models/urdf/g1_d.urdf、unitree-g1d-grasp 由来)
+を同梱し、urdf_path 未指定時は自動で使う。腕関節名は同URDFと全一致を
+確認済み。二足G1のURDFで代用していた従来前提は置き換えた。
 """
 from __future__ import annotations
 
@@ -40,7 +46,7 @@ class G1DArm(ArmInterface):
         self.side = side
         self.joints = RIGHT_ARM_JOINTS if side == "right" else LEFT_ARM_JOINTS
         self.network_interface = network_interface
-        self.urdf_path = urdf_path
+        self.urdf_path = urdf_path or self._bundled_urdf_path()
         self.wrist_frame = wrist_frame or (
             "right_wrist_yaw_joint" if side == "right" else "left_wrist_yaw_joint"
         )
@@ -95,6 +101,22 @@ class G1DArm(ArmInterface):
         self._target_q: list[float] | None = None
         self._running = False
         self._pin = None  # pinocchio model (IK用)
+
+    @staticmethod
+    def _bundled_urdf_path() -> str | None:
+        """同梱の G1-D 専用URDF (models/urdf/g1_d.urdf) を探す。"""
+        import os
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(here, "..", "models", "urdf", "g1_d.urdf"),
+            os.path.join(here, "models", "urdf", "g1_d.urdf"),
+            os.path.join(os.getcwd(), "models", "urdf", "g1_d.urdf"),
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return os.path.normpath(path)
+        return None
 
     # ---------- 接続 ----------
     def connect(self) -> None:
@@ -165,7 +187,8 @@ class G1DArm(ArmInterface):
         """
         if self.urdf_path is None:
             raise RuntimeError(
-                "IKには URDF が必要。G1DConfig.urdf_path に G1 の URDF を設定するか、"
+                "IKには URDF が必要。同梱の G1-D URDF (models/urdf/g1_d.urdf) が "
+                "見つからない。G1DConfig.urdf_path に明示するか、"
                 "教示ポーズ方式 (teach_poses) を使うこと。"
             )
         import numpy as np

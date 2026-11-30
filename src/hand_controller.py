@@ -105,7 +105,33 @@ class Revo2Hand:
         if not devices:
             raise RuntimeError("Revo2 Touch が見つからない。配線/電源/ポートを確認。")
         self._ctx = await sdk.init_from_detected(devices[0])
+        found = await self.probe_slave_id()
+        if found != self.cfg.slave_id:
+            self.cfg.slave_id = found  # 設定と違う個体が応答した場合は合わせる
         await self._init_official()
+
+    async def probe_slave_id(self) -> int:
+        """応答するスレーブIDを走査する (RoboClaw の probe 方式)。
+
+        左 0x7E / 右 0x7F の固定決め打ちだと、個体や配線の差し替えで
+        無応答になる。設定値→0x7E→0x7F の順に motor_status を読み、
+        応答したIDを返す。どれも応答しなければ設定値のまま返す。
+        """
+        candidates = list(dict.fromkeys([self.cfg.slave_id, 0x7E, 0x7F]))
+        for sid in candidates:
+            try:
+                status = await self._call(self._ctx, "get_motor_status", sid)
+                if status is not None and getattr(status, "positions", None):
+                    return sid
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                pos = await self._call(self._ctx, "get_finger_positions", sid)
+                if pos:
+                    return sid
+            except Exception:  # noqa: BLE001
+                continue
+        return self.cfg.slave_id
 
     async def _call(self, obj, name, *args):
         """SDKの同期/非同期どちらのバインディングでも呼べるようにする。"""
@@ -236,9 +262,31 @@ class Revo2Hand:
         self.bean_body.offset_along_mm += shift * 0.5
         return True
 
+    async def read_motor_status(self) -> dict | None:
+        """モータ状態 (位置/速度/電流/状態) を読む。simでは None。
+
+        公式例は get_finger_positions でなく get_motor_status に統一
+        されている (SDK 2.0.9)。電流は -1000〜1000 (mA相当)、
+        状態には STALL が含まれる。
+        """
+        if self.sim or self._ctx is None:
+            return None
+        raw = await self._call(self._ctx, "get_motor_status", self.cfg.slave_id)
+        if raw is None:
+            return None
+        return {
+            "positions": list(getattr(raw, "positions", []) or []),
+            "speeds": list(getattr(raw, "speeds", []) or []),
+            "currents": list(getattr(raw, "currents", []) or []),
+            "states": list(getattr(raw, "states", []) or []),
+        }
+
     async def get_positions(self) -> list[int]:
         if self.sim:
             return list(self._positions)
+        status = await self.read_motor_status()
+        if status and status["positions"]:
+            return [int(p) for p in status["positions"]]
         return list(await self._ctx.get_finger_positions(self.cfg.slave_id))
 
     # ---------- 触覚 ----------
@@ -684,8 +732,27 @@ class Revo2Hand:
         ) and touch.contact("index", self.cfg.touch_contact_threshold)
 
     async def is_crushed(self) -> bool:
-        """締めすぎ判定 (実機では電流値でも併せて見る想定)。"""
+        """締めすぎ判定。触覚に加え、実機ではモータ電流と STALL でも見る。
+
+        電流は公式 MotorStatus の currents (親指・人差し指)、状態は
+        states の STALL。どちらか立てば潰し扱いにする (安全側)。
+        simでは motor_status が無いので触覚のみ (従来通り)。
+        """
         touch = await self.read_touch()
-        return any(
+        if any(
             v >= self.cfg.touch_crush_threshold for v in touch.normal_force.values()
-        )
+        ):
+            return True
+        status = await self.read_motor_status()
+        if not status:
+            return False
+        currents = status["currents"]
+        for idx in (THUMB, INDEX):
+            if idx < len(currents) and abs(currents[idx]) >= self.cfg.motor_crush_current:
+                return True
+        return any(self._is_stall(s) for s in status["states"])
+
+    @staticmethod
+    def _is_stall(state) -> bool:
+        name = getattr(state, "name", None) or str(state)
+        return "STALL" in str(name).upper()
