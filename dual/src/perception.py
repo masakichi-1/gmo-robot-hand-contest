@@ -20,6 +20,8 @@ class Bean:
     diameter_mm: float = 8.0
     isolation_mm: float = 999.0   # 最も近い別の豆までの距離。大きいほど掴みやすい
     roundness: float = 0.8        # 楕円の短径/長径。1に近いほど丸い (転がりやすい)
+    u_px: float | None = None     # 画像上の中心 (検出の内部処理用。sim では None)
+    v_px: float | None = None
 
 
 def _score_beans(beans: list[Bean]) -> list[Bean]:
@@ -77,6 +79,14 @@ class CameraPerception:
             self._cap = cv2.VideoCapture(cam_cfg.index)
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, cam_cfg.width)
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cam_cfg.height)
+            # バッファに溜まった古いフレームを読まないよう最小にする
+            # (効かないドライバもあるので read_fresh でも読み捨てる)
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # ピクセル単位の閾値は mm_per_pixel=0.15 で詰めた値。カメラの
+        # 距離/解像度が変わっても同じ物理サイズを意味するよう倍率を掛ける
+        # (以前は 0.15 決め打ちで、キャリブレーションで mm/px が変わると
+        # 融合判定・分離・残差回収が全部ずれた)
+        self._s = 0.15 / cam_cfg.mm_per_pixel
         self._H = None
         if cam_cfg.homography_points_px and cam_cfg.homography_points_mm:
             import numpy as np
@@ -96,9 +106,22 @@ class CameraPerception:
         cx, cy, _ = self.arm_cfg.source_plate_xyz
         return cx + (u - ox) * self.cam.mm_per_pixel, cy + (v - oy) * self.cam.mm_per_pixel
 
-    def detect(self) -> list[Bean]:
+    def read_fresh(self):
+        """最新のフレームを返す (失敗時 None)。
+
+        VideoCapture はフレームをバッファに溜めるため、そのまま read() すると
+        数フレーム前 (=豆を取る前) の画像が返ることがある。先に読み捨てる。
+        """
+        if self._cap is None:
+            return None
+        for _ in range(max(0, self.cam.flush_frames)):
+            self._cap.grab()
         ok, frame = self._cap.read()
-        if not ok:
+        return frame if ok else None
+
+    def detect(self) -> list[Bean]:
+        frame = self.read_fresh()
+        if frame is None:
             return []
         return self.detect_from_frame(frame)
 
@@ -155,21 +178,22 @@ class CameraPerception:
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         beans = []
+        s, s2 = self._s, self._s ** 2
         for c in contours:
             area = cv2.contourArea(c)
-            if area < self.cam.bean_min_area_px:
+            if area < self.cam.bean_min_area_px * s2:
                 continue
             # 単体か融合かは面積だけでは決めない。小さい豆2粒がくっつくと
             # 面積は単体上限より小さいまま重心が粒間に落ちる (実測で確認)。
             # 楕円フィットの長径が単体の最大 (直径10mm→約67px) を超えたら
             # 融合として扱う
-            merged = area > 2000
-            if not merged and area > 1100 and len(c) >= 5:
+            merged = area > 2000 * s2
+            if not merged and area > 1100 * s2 and len(c) >= 5:
                 (_, axes, _) = cv2.fitEllipse(c)
                 ellipse_area = math.pi * axes[0] / 2 * axes[1] / 2
                 if ellipse_area > 0 and area / ellipse_area < 0.87:
                     merged = True
-                if max(axes) > 72:
+                if max(axes) > 72 * s:
                     merged = True
             if not merged:
                 # 単体豆: 重心で十分正確。直径は楕円フィットの長径から取る
@@ -177,12 +201,19 @@ class CameraPerception:
                 m = cv2.moments(c)
                 if m["m00"] == 0:
                     continue
-                x_mm, y_mm = self._px_to_mm(m["m10"] / m["m00"], m["m01"] / m["m00"])
+                u, v = m["m10"] / m["m00"], m["m01"] / m["m00"]
+                x_mm, y_mm = self._px_to_mm(u, v)
                 diameter = 2 * math.sqrt(area / math.pi) * self.cam.mm_per_pixel
+                roundness = 0.8
                 if len(c) >= 5:
                     (_, axes, _) = cv2.fitEllipse(c)
                     diameter = max(axes) * self.cam.mm_per_pixel
-                beans.append(Bean(x_mm, y_mm, diameter_mm=diameter))
+                    # 丸さ (短径/長径)。以前は単体豆で計算しておらず常に 0.8 で、
+                    # 実機では「丸い豆は穏やかに運ぶ」分岐が一度も働かなかった
+                    if max(axes) > 0:
+                        roundness = min(1.0, max(0.3, min(axes) / max(axes)))
+                beans.append(Bean(x_mm, y_mm, diameter_mm=diameter, roundness=roundness,
+                                  u_px=u, v_px=v))
             else:
                 # 大きい輪郭は豆同士がくっついて融合した可能性。
                 # 距離変換のピークで個々の豆に分離する
@@ -202,6 +233,8 @@ class CameraPerception:
         cv2 = self._cv2
         import numpy as np
 
+        s, s2 = self._s, self._s ** 2
+        mpp = self.cam.mm_per_pixel
         x, y, w, h = cv2.boundingRect(contour)
         roi = np.zeros((h, w), np.uint8)
         shifted = contour.copy()
@@ -210,154 +243,139 @@ class CameraPerception:
         cv2.drawContours(roi, [shifted], -1, 255, -1)
         dist = cv2.distanceTransform(roi, cv2.DIST_L2, 5)
         work = dist.copy()
-        beans = []
-        centers_px: list[tuple[int, int]] = []
-        peaks_val: list[float] = []
-        fallback_flags: list[bool] = []   # 直径を標準値で代用した (隠れ豆候補) か
+        # 内部表現は ROI 内のピクセル座標: [u, v, 直径mm, 丸さ, 代用フラグ]。
+        # mm への変換は最後に1回だけ行う (ホモグラフィでも後処理が効くように)
+        items: list[list] = []
         # 2段階: まず確実なピーク (短半径9px以上)、次に重なりで痩せたピーク。
         # 豆の中心同士は物理的に28px以上離れるので、それより近いピークは
         # 同一粒の残りカスとして捨てる (全段階共通)
-        for stage, min_peak in enumerate((9.0, 9.5)):
+        for stage, min_peak in enumerate((9.0 * s, 9.5 * s)):
             while True:
                 _, peak, _, peak_loc = cv2.minMaxLoc(work)
                 if peak < min_peak:
                     break
-                if peak > 25:
+                if peak > 25 * s:
                     # 山積みの中心は距離変換が単体豆の短半径 (最大約23px) を
                     # 超えるが、そこは豆の中心ではない。豆として登録せず、
                     # 小さく潰して周囲の本当の中心を浮かび上がらせる
-                    cv2.circle(work, peak_loc, 8, 0, -1)
+                    cv2.circle(work, peak_loc, max(1, int(8 * s)), 0, -1)
                     continue
-                if centers_px and any(
-                    math.hypot(peak_loc[0] - cx0, peak_loc[1] - cy0) < 25
-                    for cx0, cy0 in centers_px
+                if items and any(
+                    math.hypot(peak_loc[0] - it[0], peak_loc[1] - it[1]) < 25 * s
+                    for it in items
                 ):
-                    cv2.circle(work, peak_loc, 6, 0, -1)
+                    cv2.circle(work, peak_loc, max(1, int(6 * s)), 0, -1)
                     continue
-                cx, cy = peak_loc[0] + x, peak_loc[1] + y
-                centers_px.append(peak_loc)
-                peaks_val.append(float(peak))
-                x_mm, y_mm = self._px_to_mm(cx, cy)
                 # ピーク距離 ≒ 楕円の短半径。長径換算で直径を近似。
                 # 隠れて痩せた豆は小さく出るので、その場合は標準サイズで代用
-                diameter = 2 * peak / 0.68 * self.cam.mm_per_pixel
+                diameter = 2 * peak / 0.68 * mpp
                 is_fallback = diameter < self.cam.bean_min_diameter_mm
                 if is_fallback:
                     diameter = 8.0
-                fallback_flags.append(is_fallback)
-                beans.append(Bean(x_mm, y_mm, diameter_mm=diameter))
+                items.append([float(peak_loc[0]), float(peak_loc[1]), diameter, 0.8,
+                              is_fallback])
                 # その豆の領域全体を消してから次のピークを探す。
                 # 消し残しがあると1粒を2回数える。ただし消す半径は単体豆の
                 # サイズで頭打ちにする (山積みで隣の中心まで消さない)
-                cv2.circle(work, peak_loc, int(min(peak, 24) * 1.3), 0, -1)
+                cv2.circle(work, peak_loc, int(min(peak, 24 * s) * 1.3), 0, -1)
         # 中心の精緻化: 輪郭内の画素を最も近いピークへ割り当て、その重心を中心にする。
         # ピーク点そのままより、軽い重なり条件では真の中心に寄る
-        if beans and centers_px:
-            import numpy as np
-
+        if items:
             ys, xs = np.nonzero(roi)
             if len(xs):
                 pts = np.stack([xs, ys], axis=1).astype(np.float32)
-                peaks = np.array(centers_px, dtype=np.float32)
+                peaks = np.array([[it[0], it[1]] for it in items], dtype=np.float32)
                 d2 = ((pts[:, None, :] - peaks[None, :, :]) ** 2).sum(axis=2)
                 assign = d2.argmin(axis=1)
-                refined: list[Bean] = []
-                refined_flags: list[bool] = []
-                for k, b in enumerate(beans):
+                refined: list[list] = []
+                for k, it in enumerate(items):
                     sel = pts[assign == k]
                     # 割り当て面積が小さすぎる検出は、隣の豆の残りカス
                     # (ローブ) なので捨てる。25%以下しか見えていない豆は
                     # どのみち掴めないので、落としても実害はない
-                    if len(sel) >= 380:
-                        cx = float(sel[:, 0].mean()) + x
-                        cy = float(sel[:, 1].mean()) + y
-                        x_mm, y_mm = self._px_to_mm(cx, cy)
+                    if len(sel) >= 380 * s2:
+                        cu = float(sel[:, 0].mean())
+                        cv_ = float(sel[:, 1].mean())
                         # 丸さ: 割り当て画素の共分散の固有値比 (短軸/長軸)
                         pts_c = sel - sel.mean(axis=0)
                         cov = (pts_c.T @ pts_c) / len(sel)
                         ev = np.linalg.eigvalsh(cov)
                         roundness = float(np.sqrt(max(ev[0], 1e-6) / max(ev[1], 1e-6)))
                         roundness = min(1.0, max(0.3, roundness))
-                        refined.append(Bean(x_mm, y_mm, diameter_mm=b.diameter_mm,
-                                            roundness=roundness))
-                        refined_flags.append(fallback_flags[k])
-                beans = refined
-                fallback_flags = refined_flags
+                        refined.append([cu, cv_, it[2], roundness, it[4]])
+                items = refined
         # 弱い検出 (隠れ豆候補=直径代用 / 異常に小さい直径) が確実な検出の
         # すぐ近くにある場合は、粒間の鞍部や残りカスとみなして落とす
-        if len(beans) == len(fallback_flags):
-            def _weak(i: int) -> float | None:
-                if fallback_flags[i]:
-                    return 6.2
-                if beans[i].diameter_mm < 6.0:
-                    return 4.5
-                return None
+        def _weak(it) -> float | None:
+            if it[4]:
+                return 6.2
+            if it[2] < 6.0:
+                return 4.5
+            return None
 
-            beans = [
-                b
-                for i, b in enumerate(beans)
-                if _weak(i) is None
-                or all(
-                    math.hypot(b.x_mm - o.x_mm, b.y_mm - o.y_mm) > _weak(i)
-                    for j, o in enumerate(beans)
-                    if j != i and _weak(j) is None
-                )
-            ]
+        def _dist_mm(a, b) -> float:
+            return math.hypot(a[0] - b[0], a[1] - b[1]) * mpp
+
+        items = [
+            it
+            for it in items
+            if _weak(it) is None
+            or all(_dist_mm(it, o) > _weak(it) for o in items if o is not it and _weak(o) is None)
+        ]
         # 後処理 (合成による解析)。巨大な山では実在の豆も「他人に覆われて」
         # 見えるため、幻の除去基準を厳しくして適用する
-        beans = self._polish_cluster(
-            roi, beans, x, y, strict_prune=cv2.contourArea(contour) >= 6000)
-        # 近すぎる中心は同一粒の二重検出として間引く
-        deduped: list[Bean] = []
-        for b in beans:
-            if all(math.hypot(b.x_mm - d.x_mm, b.y_mm - d.y_mm) > 2.5 for d in deduped):
-                deduped.append(b)
-        return deduped
+        items = self._polish_cluster(
+            roi, items, strict_prune=cv2.contourArea(contour) >= 6000 * s2)
+        beans: list[Bean] = []
+        for u, v, diameter, roundness, _ in items:
+            x_mm, y_mm = self._px_to_mm(u + x, v + y)
+            b = Bean(x_mm, y_mm, diameter_mm=diameter, roundness=roundness,
+                     u_px=u + x, v_px=v + y)
+            # 近すぎる中心は同一粒の二重検出として間引く
+            if all(math.hypot(b.x_mm - d.x_mm, b.y_mm - d.y_mm) > 2.5 for d in beans):
+                beans.append(b)
+        return beans
 
-    def _polish_cluster(self, roi, beans: list[Bean], ox: int, oy: int,
-                        strict_prune: bool = False) -> list[Bean]:
-        """クラスタ検出の後処理 (合成による解析):
+    def _polish_cluster(self, roi, items: list[list],
+                        strict_prune: bool = False) -> list[list]:
+        """クラスタ検出の後処理 (合成による解析)。items は ROI 内ピクセル座標。
+
         1. 他の豆にほぼ覆われている検出 = 粒間の幻 → 除去
         2. どの豆にも説明されないマスク残差 → 漏れとして追加
         3. 中心を局所探索でマスクへの一致が最大になる位置へ磨く
+        以前は mm 座標から単純スケールでピクセルへ戻していたため、
+        ホモグラフィ設定時は丸ごと無効化されていた。
         """
-        if not beans or self._H is not None:
-            return beans
+        if not items:
+            return items
         import numpy as np
 
         cv2 = self._cv2
+        s, s2 = self._s, self._s ** 2
         mpp = self.cam.mm_per_pixel
-        plate_cx, plate_cy, _ = self.arm_cfg.source_plate_xyz
-        gox, goy = self.cam.origin_px
-
-        def to_roi_px(b: Bean) -> tuple[float, float]:
-            u = gox + (b.x_mm - plate_cx) / mpp - ox
-            v = goy + (b.y_mm - plate_cy) / mpp - oy
-            return u, v
-
         h, w = roi.shape
         mask = roi > 0
-        items = []
-        for b in beans:
-            u, v = to_roi_px(b)
-            r = (b.diameter_mm / 2) / mpp * 0.9
-            items.append([u, v, r, b.diameter_mm])
+        yy, xx = np.mgrid[0:h, 0:w]
+
+        def radius(diameter_mm: float) -> float:
+            return (diameter_mm / 2) / mpp * 0.9
 
         def coverage() -> np.ndarray:
             cov = np.zeros((h, w), np.int32)
-            yy, xx = np.mgrid[0:h, 0:w]
-            for u, v, r, _ in items:
-                cov += ((xx - u) ** 2 + (yy - v) ** 2 <= r * r)
+            for it in items:
+                r = radius(it[2])
+                cov += ((xx - it[0]) ** 2 + (yy - it[1]) ** 2 <= r * r)
             return cov
 
+        items = [list(it) for it in items]
         # 1. 幻の除去: 自分だけが説明する面積が小さく、大半が他人と重なる豆
         changed = True
         while changed and len(items) > 1:
             changed = False
             cov = coverage()
-            yy, xx = np.mgrid[0:h, 0:w]
-            for i, (u, v, r, _) in enumerate(items):
-                disk = (xx - u) ** 2 + (yy - v) ** 2 <= r * r
+            for i, it in enumerate(items):
+                r = radius(it[2])
+                disk = (xx - it[0]) ** 2 + (yy - it[1]) ** 2 <= r * r
                 area = int(disk.sum())
                 if area == 0:
                     continue
@@ -375,18 +393,17 @@ class CameraPerception:
                 residual.astype(np.uint8), 8)
             added = False
             for k in range(1, n):
-                if stats[k, cv2.CC_STAT_AREA] < 450:
+                if stats[k, cv2.CC_STAT_AREA] < 450 * s2:
                     continue
                 comp_mask = (labels == k).astype(np.uint8)
                 dist = cv2.distanceTransform(comp_mask, cv2.DIST_L2, 5)
                 _, peak, _, loc = cv2.minMaxLoc(dist)
-                if peak < 9:
+                if peak < 9 * s:
                     continue
                 diameter = 2 * peak / 0.68 * mpp
                 if diameter < self.cam.bean_min_diameter_mm:
                     diameter = 8.0
-                items.append([float(loc[0]), float(loc[1]),
-                              (diameter / 2) / mpp * 0.9, diameter])
+                items.append([float(loc[0]), float(loc[1]), diameter, 0.8, False])
                 added = True
                 break
             if not added:
@@ -394,27 +411,24 @@ class CameraPerception:
         # 3. 中心の局所探索: マスク内一致 − 2×マスク外はみ出し が最大の位置へ。
         # はみ出しを重く見るのは、重なった豆で見える部分に引っ張られて
         # 中心がずれていくのを防ぐため。改善が小さい場合は動かさない
-        yy, xx = np.mgrid[0:h, 0:w]
+        step = max(1, int(round(s)))
         for it in items:
-            def _score(u: float, v: float, r: float) -> int:
+            r = radius(it[2])
+
+            def _score(u: float, v: float) -> int:
                 disk = (xx - u) ** 2 + (yy - v) ** 2 <= r * r
                 return int((disk & mask).sum()) - 2 * int((disk & ~mask).sum())
 
-            base = _score(it[0], it[1], it[2])
+            base = _score(it[0], it[1])
             best = (base, it[0], it[1])
             for du in (-2, -1, 0, 1, 2):
                 for dv in (-2, -1, 0, 1, 2):
-                    s = _score(it[0] + du, it[1] + dv, it[2])
-                    if s > best[0]:
-                        best = (s, it[0] + du, it[1] + dv)
+                    sc = _score(it[0] + du * step, it[1] + dv * step)
+                    if sc > best[0]:
+                        best = (sc, it[0] + du * step, it[1] + dv * step)
             if best[0] > base * 1.03:
                 it[0], it[1] = best[1], best[2]
-
-        out = []
-        for u, v, _, diameter in items:
-            x_mm, y_mm = self._px_to_mm(u + ox, v + oy)
-            out.append(Bean(x_mm, y_mm, diameter_mm=diameter))
-        return out
+        return items
 
     def close(self) -> None:
         if self._cap is not None:

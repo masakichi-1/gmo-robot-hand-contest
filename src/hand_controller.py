@@ -101,7 +101,16 @@ class Revo2Hand:
         import bc_stark_sdk as sdk  # pip install bc-stark-sdk
 
         self._sdk = sdk
-        devices = await sdk.auto_detect(port=self.cfg.port, protocol=None)
+        # protocol を "auto" 以外にしていれば、その方式だけを探す
+        # (以前は設定に関係なく全方式を走査していた)
+        proto = None
+        if self.cfg.protocol and self.cfg.protocol.lower() != "auto":
+            enum = getattr(sdk, "StarkProtocolType", None)
+            proto = getattr(enum, self.cfg.protocol, None) if enum is not None else None
+        try:
+            devices = await sdk.auto_detect(port=self.cfg.port, protocol=proto)
+        except TypeError:
+            devices = await sdk.auto_detect(port=self.cfg.port)
         if not devices:
             raise RuntimeError("Revo2 Touch が見つからない。配線/電源/ポートを確認。")
         self._ctx = await sdk.init_from_detected(devices[0])
@@ -731,17 +740,20 @@ class Revo2Hand:
             "thumb", self.cfg.touch_contact_threshold
         ) and touch.contact("index", self.cfg.touch_contact_threshold)
 
-    async def is_crushed(self) -> bool:
+    async def is_crushed(self, touch_threshold: int | None = None) -> bool:
         """締めすぎ判定。触覚に加え、実機ではモータ電流と STALL でも見る。
 
         電流は公式 MotorStatus の currents (親指・人差し指)、状態は
-        states の STALL。どちらか立てば潰し扱いにする (安全側)。
+        states の STALL。見るのはピンチに使う親指・人差し指だけ:
+        以前は全指の STALL を見ていたが、道具を握っている中指〜小指は
+        常時 STALL になりうるため、毎回「潰し」と誤判定する恐れがあった。
+        STALL はピンチ指でも「豆に当たって止まった」だけで立つ可能性が
+        あるので、stall_counts_as_crush で外せる (ラボで要確認)。
         simでは motor_status が無いので触覚のみ (従来通り)。
         """
+        thr = self.cfg.touch_crush_threshold if touch_threshold is None else touch_threshold
         touch = await self.read_touch()
-        if any(
-            v >= self.cfg.touch_crush_threshold for v in touch.normal_force.values()
-        ):
+        if any(v >= thr for v in touch.normal_force.values()):
             return True
         status = await self.read_motor_status()
         if not status:
@@ -750,7 +762,10 @@ class Revo2Hand:
         for idx in (THUMB, INDEX):
             if idx < len(currents) and abs(currents[idx]) >= self.cfg.motor_crush_current:
                 return True
-        return any(self._is_stall(s) for s in status["states"])
+        if not self.cfg.stall_counts_as_crush:
+            return False
+        states = status["states"]
+        return any(self._is_stall(states[i]) for i in (THUMB, INDEX) if i < len(states))
 
     @staticmethod
     def _is_stall(state) -> bool:

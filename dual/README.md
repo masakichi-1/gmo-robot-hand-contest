@@ -23,6 +23,27 @@ grasp と release だけで、approach と transport はもう片腕の作業と
 本番ランナーのスモーク: `python src/main_contest_dual.py --sim --duration 60 --beans 300`
 → 60秒で127粒 (0.47秒/粒) を確認済み。
 
+## 実機向けの安全設定 (2026-12-06 追加)
+
+| オプション | 既定 | 内容 |
+|---|---|---|
+| `--interlock zones` | sim の既定 | 元皿/先皿ゾーンだけロックし、移動は重ねる (上の表の数字) |
+| `--interlock exclusive` | 実機の既定 | 作業空間に入る腕は常に1本。もう片腕はホームで待つ。速度は単腕並み |
+| `--no-split` | 担当分けあり | 担当分け = 各腕が元皿の自分側半分の豆を優先 (腕が皿上で交差しにくい) |
+
+sim 60秒 (300粒, seed 42): zones+担当分け 136粒 / zones・担当分けなし 140粒 /
+exclusive 67粒。実機は exclusive で始め、両腕の経路が干渉しないことを
+低速で確かめてから zones に切り替える。
+
+2026-12-06 の修正:
+- ハンド2台が1つの HandConfig を共有し、両方が右手のポート (ttyUSB1)・
+  スレーブID (0x7F) に繋ぎに行っていた → `config.hand_config_for(side)` で
+  腕ごとに分ける (左手は `HandConfig.left_port` / `left_slave_id`)
+- G1DArm を2つ作ると DDS 初期化が2回走り、2つのパブリッシャが
+  rt/arm_sdk で互いの腕を kp=0 (脱力) で上書きし合っていた →
+  `g1d_arm._ArmSdkBus` が1本の送信にまとめる
+- 中核コード (src と同一のファイル) は単腕版のレビュー修正を同期済み
+
 ## 前提・未検証事項 (重要)
 
 - ハンドが2台要る (BrainCo Revo2 Touch ×2)
@@ -32,14 +53,15 @@ grasp と release だけで、approach と transport はもう片腕の作業と
   ことは干渉しない前提。実機では皿の担当半分を分ける等の対策が要る
 - ゾーン間の移動経路同士の干渉、共通の腰・胴体の競合はモデル化
   していない (ゾーンロックのみ)。実効率が7割でも約0.67秒/粒・450粒
-- 実機の G1DArm は左右2インスタンス。DDS 初期化はプロセスで
-  1回だけにする必要がある (統合時に確認)
+- 実機の G1DArm は左右2インスタンス。DDS 初期化と送信は共有バスが
+  1本にまとめる (実機での動作は未確認)
 - 単腕版と同じく、摩擦・豆の硬さ等の sim パラメータは全て仮定値で
   実測キャリブレーションが前提
 
 ## ファイル
 
-- `src/main_contest_dual.py` — 両腕の本番エントリ
+- `src/main_contest_dual.py` — 両腕の本番エントリ (--interlock / --no-split)
+- `src/real_setup.py` — 実機起動の共通処理 (単腕版と同一)
 - `src/dual_arm.py` — パイプラインの離散イベントシミュレーション
 - `src/benchmark_dual.py` — 実コードからフェーズ実測を集めて両腕換算
 - `src/pick_and_place.py` — pick/place 分割済みの状態遷移 (単腕でも使用)

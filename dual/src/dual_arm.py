@@ -25,12 +25,13 @@ benchmark_dual.py が呼び出す。
 from __future__ import annotations
 
 
-def simulate_pipeline(samples: list[tuple]) -> dict:
+def simulate_pipeline(samples: list[tuple], exclusive: bool = False) -> dict:
     """フェーズサンプル列から両腕パイプラインの makespan を計算する。
 
     samples: [(approach秒, grasp秒, transport秒, release秒, 成功か)]。
     失敗した区間以降は 0。旧形式 (pick秒, place秒, 成功か) も受け付ける
     (approach=0, grasp=pick, transport+release=place として扱う)。
+    exclusive=True は作業空間に1本しか入れない運用 (全区間が直列)。
     """
     arm_free = [0.0, 0.0]
     src_free = 0.0    # grasp ゾーンが空く時刻
@@ -45,6 +46,16 @@ def simulate_pipeline(samples: list[tuple]) -> dict:
         else:
             ap, gr, tr, rel, success = s
         a = 0 if arm_free[0] <= arm_free[1] else 1
+        if exclusive:
+            # 前の腕が作業を終えるまで入れない (approach もロック内)
+            start = max(arm_free)
+            end = start + ap + gr + tr + rel
+            arm_free[a] = end
+            grasp_busy += gr
+            release_busy += rel
+            makespan = max(makespan, end)
+            ok += 1 if success else 0
+            continue
         t = arm_free[a] + ap                    # approach (ロックなし)
         g_start = max(t, src_free)              # grasp (元皿ゾーン)
         g_end = g_start + gr

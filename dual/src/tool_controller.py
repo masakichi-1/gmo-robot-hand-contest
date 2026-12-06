@@ -90,6 +90,94 @@ class ToolHand(Revo2Hand):
     def friction_mu(self) -> float:
         return self.p["mu_tip"]
 
+    # ---------- 実機: 道具のバネ反力 (ベースライン) の差し引き ----------
+    # 指は道具の腕を常に押しているので、触覚は豆に触れる前からバネ反力を
+    # 拾う。そのままでは「接触」閾値 (30) が空振りでも立ち、力制御の目標帯も
+    # バネ反力だけで満たされうる。豆なしで閉じ量ごとの反力を測っておき
+    # (calibrate_baseline / lab_tools.py tool-baseline)、実機の読みから引く。
+    _baseline: list | None = None   # [(閉じ量, 親指の力, 人差し指の力), ...]
+
+    async def connect(self) -> None:
+        await super().connect()
+        from config import repo_path
+
+        path = repo_path(getattr(self.cfg, "tool_baseline_path", None))
+        if not self.sim and path:
+            import os
+
+            if os.path.isfile(path):
+                self.load_baseline(path)
+            else:
+                print(f"[ToolHand] ベースライン {path} が無い。lab_tools.py tool-baseline で作ること")
+
+    async def calibrate_baseline(self, step: int = 20, samples: int = 5) -> list:
+        """豆を挟まずに道具を閉じていき、閉じ量ごとの反力を記録する (実機専用)。"""
+        from hand_controller import INDEX, THUMB
+
+        await self.pinch_ready()
+        pose = list(await self.get_positions())
+        start = max(pose[THUMB], pose[INDEX])
+        table = []
+        self._baseline = None   # 生の値を読む
+        for close in range(start, self.cfg.pinch_close_max + 1, step):
+            pose[THUMB] = pose[INDEX] = close
+            await self.set_pose(pose, duration_ms=80)
+            th = ix = 0.0
+            for _ in range(samples):
+                t = await Revo2Hand.read_touch(self)
+                th += t.normal_force["thumb"]
+                ix += t.normal_force["index"]
+            table.append((close, th / samples, ix / samples))
+        await self.pinch_ready()
+        self._baseline = table
+        return table
+
+    def save_baseline(self, path: str) -> None:
+        import json
+        import os
+
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"tool": self.tool, "mount": self.mount, "table": self._baseline},
+                      f, ensure_ascii=False, indent=1)
+
+    def load_baseline(self, path: str) -> None:
+        import json
+
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("tool") != self.tool:
+            raise RuntimeError(f"ベースラインは {data.get('tool')} 用。今の道具は {self.tool}")
+        self._baseline = [tuple(r) for r in data["table"]]
+
+    def baseline_at(self, close: float) -> tuple[float, float]:
+        """閉じ量 close での (親指, 人差し指) のバネ反力 (線形補間、範囲外は端の値)。"""
+        tb = self._baseline
+        if not tb:
+            return 0.0, 0.0
+        if close <= tb[0][0]:
+            return tb[0][1], tb[0][2]
+        for (c0, a0, b0), (c1, a1, b1) in zip(tb, tb[1:]):
+            if close <= c1:
+                k = (close - c0) / max(c1 - c0, 1e-9)
+                return a0 + (a1 - a0) * k, b0 + (b1 - b0) * k
+        return tb[-1][1], tb[-1][2]
+
+    async def read_touch(self) -> TouchReading:
+        t = await super().read_touch()
+        if self.sim or not self._baseline:
+            return t
+        from hand_controller import INDEX, THUMB
+
+        # 豆に当たると指は指令位置まで閉じ切らないので、実位置で引く
+        status = await self.read_motor_status()
+        pos = status["positions"] if status and status["positions"] else self._positions
+        bt, bi = self.baseline_at(pos[THUMB]), self.baseline_at(pos[INDEX])
+        force = dict(t.normal_force)
+        force["thumb"] = int(max(0, force["thumb"] - bt[0]))
+        force["index"] = int(max(0, force["index"] - bi[1]))
+        return TouchReading(force, t.proximity)
+
     def tip_force_n(self) -> float:
         return super().tip_force_n() * self.p["transmission"]
 
@@ -165,9 +253,11 @@ class ToolHand(Revo2Hand):
             return self._rng.random() > 0.5
         return True
 
-    async def is_crushed(self) -> bool:
+    async def is_crushed(self, touch_threshold: int | None = None) -> bool:
         if not self.sim:
-            return await super().is_crushed()
+            # 実機でも道具の潰し閾値を使う (以前は config の指用の値だった)
+            return await super().is_crushed(
+                self.p["crush_threshold"] if touch_threshold is None else touch_threshold)
         touch = await self.read_touch()
         return any(v >= self.p["crush_threshold"] for v in touch.normal_force.values())
 

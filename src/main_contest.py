@@ -2,7 +2,7 @@
 
 使い方:
   シミュレーション:  python main_contest.py --sim --duration 10
-  実機:              python main_contest.py            (要: 実機アーム実装)
+  実機:              python main_contest.py            (要: docs/calibration-procedure.md の設定)
 """
 from __future__ import annotations
 
@@ -28,30 +28,15 @@ async def run(sim: bool, duration: float, n_beans: int, seed: int | None,
     if sim:
         perception = SimulatedPerception(cfg.arm, n_beans=n_beans, seed=seed)
     else:
-        # 実機: G1-D のアーム + カメラ認識
-        from g1d_arm import G1DArm
+        # 実機: G1-D のアーム + カメラ認識。足りない設定があれば動かす前に止める
         from perception import CameraPerception
+        from real_setup import check_real_config, make_arm, measure_plates
 
-        arm = G1DArm(
-            side=cfg.g1d.side,
-            network_interface=cfg.g1d.network_interface,
-            urdf_path=cfg.g1d.urdf_path,
-            wrist_frame=cfg.g1d.wrist_frame,
-        )
-        arm.connect()
+        check_real_config(cfg)
         perception = CameraPerception(cfg.camera, cfg.arm)
-        # 皿間距離が本番で変わっても追随できるよう、開始前に皿位置を実測する。
-        # 検出できなければ config の仮置き値で続行する
-        ok, frame = perception._cap.read()
-        plates = perception.detect_plates(frame) if ok else None
-        if plates is not None:
-            cfg.arm.source_plate_xyz, cfg.arm.target_plate_xyz = plates
-            d = abs(plates[1][1] - plates[0][1])
-            print(f"皿位置を実測: 皿間 {d:.0f} mm")
-        else:
-            print("皿位置の実測に失敗。config の仮置き値で続行")
+        measure_plates(cfg, perception)
+        arm = make_arm(cfg, cfg.g1d.side)
 
-    await hand.connect()
     stats: Counter = Counter()
     # sim では壁時計でなく推定時間で制限時間を数える。1試行ごとに
     # サイクル実時間 (並行した動作の重なりは差引済) を積算する。
@@ -66,6 +51,8 @@ async def run(sim: bool, duration: float, n_beans: int, seed: int | None,
 
     queue: list = []   # 検出結果のキュー。運搬中に次の豆が決まっている状態を保つ
     try:
+        # 接続失敗でもアームを手放せるよう try の中で繋ぐ
+        await hand.connect()
         while time_left():
             if not queue:
                 queue = perception.detect()
@@ -73,6 +60,10 @@ async def run(sim: bool, duration: float, n_beans: int, seed: int | None,
                 stats["no_beans_left"] += 1
                 break
             bean = queue.pop(0)
+            if not sim:
+                # 実機では取った豆の周りが動いている可能性があるので、
+                # 先読みキューは使わず毎回撮り直す (撮影は数十ms)
+                queue = []
             # 1粒あたりの試行は max_retries_per_bean+1 回まで。
             # 失敗したら再検出して (同じ豆とは限らない) 狙い直す
             for _attempt in range(cfg.max_retries_per_bean + 1):
@@ -95,7 +86,13 @@ async def run(sim: bool, duration: float, n_beans: int, seed: int | None,
                     break
                 bean = queue.pop(0)
     finally:
-        await hand.close()
+        # 例外/Ctrl-C でも、ハンドを開き、アームの arm_sdk を手放し、カメラを閉じる
+        try:
+            await hand.close()
+        finally:
+            if not sim:
+                arm.close()
+                perception.close()
     return stats
 
 

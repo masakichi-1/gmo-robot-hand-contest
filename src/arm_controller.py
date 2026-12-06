@@ -12,8 +12,13 @@ from abc import ABC, abstractmethod
 
 class ArmInterface(ABC):
     @abstractmethod
-    async def move_to(self, xyz_mm, speed: float = 1.0, via=None) -> None:
-        """手首基準点を xyz_mm (mm) へ移動。via は止まらずに通る経由点。"""
+    async def move_to(self, xyz_mm, speed: float = 1.0, via=None,
+                      accel_m_s2: float | None = None) -> None:
+        """道具先端 (TCP) を皿座標 xyz_mm (mm) へ移動。via は先に通る経由点。
+
+        accel_m_s2 は区間別の加速度指定 (皿間の移動だけ速くする)。
+        実装は必ず受け取ること (pick_and_place が常に渡す)。
+        """
 
     @abstractmethod
     async def home(self) -> None:
@@ -92,12 +97,13 @@ class SimulatedArm(ArmInterface):
         await self.move_to((0.0, 0.0, 200.0))
 
 
-# 実機用スタブ: ここに G1-D 等の SDK 呼び出しを書く
+# 実機用スタブ (G1-D は g1d_arm.G1DArm が実装済み。別アーム用のひな形)
 class RealArm(ArmInterface):
     def __init__(self, *args, **kwargs):
         raise NotImplementedError(
             "アーム実機のSDKに合わせて move_to/home を実装して差し替えること"
         )
 
-    async def move_to(self, xyz_mm, speed: float = 1.0) -> None: ...
+    async def move_to(self, xyz_mm, speed: float = 1.0, via=None,
+                      accel_m_s2: float | None = None) -> None: ...
     async def home(self) -> None: ...

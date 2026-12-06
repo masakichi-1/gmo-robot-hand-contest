@@ -1,3 +1,7 @@
 bc-stark-sdk>=2.0.9
 numpy>=1.26
 opencv-python>=4.8
+# 実機アーム (Orin 上) で必要:
+#   pin>=2.7            … pinocchio (IK)。pip 名は "pin"
+#   unitree_sdk2py      … PyPI には無い。github.com/unitreerobotics/unitree_sdk2_python から入れる
+# テスト: pytest

@@ -115,6 +115,34 @@ class PickAndPlace:
             via=via,
             accel_m_s2=self.cfg.arm.transit_accel_m_s2 if transit else None)
 
+    def _clear_z(self) -> float | None:
+        """皿の縁を越えるのに要る先端高さ (皿座標)。縁が未設定/0 なら None。
+
+        sim では plate_rim_height_mm=None を平皿 (縁0) とみなす。実機は
+        main が未設定での起動を拒否する。
+        """
+        arm = self.cfg.arm
+        rim = arm.plate_rim_height_mm
+        if not rim:
+            return None
+        base = max(arm.source_plate_xyz[2], arm.target_plate_xyz[2])
+        return base + rim + arm.rim_clearance_margin_mm
+
+    async def _lift_and_cross(self, x: float, y: float, speed: float | None = None) -> None:
+        """縁越えの移動: 今いる位置の真上へ上がってから、(x, y) の真上へ渡る。
+
+        以前は皿Aの把持高さ (+8mm) から皿Bの +1mm へ斜め一直線に動いており、
+        縁の高さが数mmを超える皿では道具が縁に当たる経路だった。
+        """
+        cz = self._clear_z()
+        if cz is None:
+            return
+        cur = getattr(self.arm, "xyz", None)
+        via = None
+        if cur is not None and float(cur[2]) < cz:
+            via = (float(cur[0]), float(cur[1]), cz)
+        await self._move_above(x, y, cz, speed=speed, via=via, transit=True)
+
     # ---------- 直列実行 (単腕) ----------
     async def try_pick_and_place(self, bean: Bean, approach_error_mm: float = 0.0,
                                  true_bean: Bean | None = None) -> PickOutcome:
@@ -174,6 +202,8 @@ class PickAndPlace:
         else:
             self.hand._ready_pose = None
 
+        # 縁のある皿では、まず縁より上を通って豆の真上まで渡る
+        await self._lift_and_cross(bean.x_mm, bean.y_mm)
         if blend:
             await self._move_above(bean.x_mm, bean.y_mm, src_z + arm.approach_height_mm,
                                    via=(bean.x_mm, bean.y_mm, src_z + arm.hover_height_mm),
@@ -290,9 +320,12 @@ class PickAndPlace:
         self.hand.notify_transport_start()
         release_h = 1
         a_tr0 = getattr(self.arm, "est_time_sec", 0.0)
+        tr_speed = cfg.arm.move_speed * ((0.7 if st.round_bean else 0.75) if st.gentle else 1.0)
+        # 縁のある皿では、上がって渡ってから下ろす (縁が無ければ何もしない)
+        await self._lift_and_cross(tgt[0], tgt[1], speed=tr_speed)
         await self._move_above(
             tgt[0], tgt[1], tgt[2] + release_h,
-            speed=cfg.arm.move_speed * ((0.7 if st.round_bean else 0.75) if st.gentle else 1.0),
+            speed=tr_speed,
             transit=True)
         # 力調整は運搬と並行して完了する (実機でも制御ループは移動中に回る)
         transport_d = getattr(self.arm, "est_time_sec", 0.0) - a_tr0
@@ -335,6 +368,12 @@ class PickAndPlace:
                     home: bool = True) -> PickOutcome:
         await self.hand.open_hand()
         if home:
+            # 皿の中から関節空間で直接ホームへ戻ると縁をかすめうるので、
+            # 縁がある場合は先に真上へ抜ける
+            cz = self._clear_z()
+            cur = getattr(self.arm, "xyz", None)
+            if cz is not None and cur is not None and float(cur[2]) < cz:
+                await self._move_above(float(cur[0]), float(cur[1]), cz)
             await self.arm.home()
         self._finish_cycle(st)
         self._fail_during = ""

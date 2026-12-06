@@ -5,7 +5,18 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+
+# リポジトリ (このパッケージ) のルート。相対パスの設定はここ基準で解決する
+REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+
+def repo_path(path: str | None) -> str | None:
+    """設定の相対パスを、実行ディレクトリでなくリポジトリのルート基準で解決する。"""
+    if path is None or os.path.isabs(path):
+        return path
+    return os.path.join(REPO_ROOT, path)
 
 
 @dataclass
@@ -16,7 +27,10 @@ class HandConfig:
     # brainco_hand_service / BrainCo の G1組付け・ROS2ノード) は全て
     # Modbus 実装で、CAN FD は未実装スタブだった (2026-11-30 GitHub精査)
     protocol: str = "Modbus"      # Modbus / CanFd / Can / auto
-    port: str | None = "/dev/ttyUSB1"  # 右手。左手は "/dev/ttyUSB0" (CALIBRATION)
+    port: str | None = "/dev/ttyUSB1"  # 右手。左手は left_port (CALIBRATION)
+    # 両腕版の左手 (hand_config_for("left") がこちらに差し替えた複製を作る)
+    left_port: str | None = "/dev/ttyUSB0"
+    left_slave_id: int = 0x7E
     baudrate: int = 460800        # Modbus RTU の公式デフォルト
     touch_variant: str = "auto"   # auto / capacitive / pressure / array (実機で判別)
     # 指位置は SDK 統一レンジ 0(開)〜1000(閉), 並びは
@@ -51,6 +65,12 @@ class HandConfig:
     # モータ電流の潰し判定 (MotorStatus.currents, -1000〜1000, CALIBRATION)。
     # 保護電流の公式例が500〜600なので、それより上に置く
     motor_crush_current: int = 850
+    # STALL 状態 (親指/人差し指) も潰しとみなすか。豆に当たって止まった
+    # だけでも立つ可能性があるので、ラボで実際の挙動を見て決める (CALIBRATION)
+    stall_counts_as_crush: bool = True
+    # 道具のバネ反力テーブル (lab_tools.py tool-baseline が作る)。実機で
+    # 触覚の読みから差し引く。無いと空振りでも「接触」が立ちうる (CALIBRATION)
+    tool_baseline_path: str | None = "models/tool_baseline.json"
 
 
 @dataclass
@@ -65,6 +85,11 @@ class ArmConfig:
     # 上限ではなく区間ごとに使う TOPP 的な考え方。デフォルトは一律 8。
     # 上げる場合はピークトルク (25Nm) と 5分間の RMS 熱負荷が前提
     transit_accel_m_s2: float = 8.0
+    # 皿の縁の高さ (皿の底面からの高さ, mm)。皿間の移動はこれ+余裕より
+    # 上を通る。None は未計測: sim では平皿 (縁0) とみなし、実機では起動を
+    # 拒否する (縁に道具を引っ掛ける事故を防ぐ) (CALIBRATION)
+    plate_rim_height_mm: float | None = None
+    rim_clearance_margin_mm: float = 5.0
 
 
 @dataclass
@@ -77,6 +102,7 @@ class CameraConfig:
     homography_points_px: tuple | None = None
     homography_points_mm: tuple | None = None
     mm_per_pixel: float = 0.15
+    flush_frames: int = 2           # 検出前に読み捨てるフレーム数 (古いフレーム対策)
     origin_px: tuple = (640.0, 360.0)
     # 炒り豆の色範囲 (HSV, 茶色)。照明で変わるので CALIBRATION
     # 色は茶色専用にしない: 皿が無彩色なら S の下限を下げても誤検出は
@@ -84,6 +110,8 @@ class CameraConfig:
     # 実機の背景・皿の色によっては要再調整 (CALIBRATION)
     bean_hsv_low: tuple = (0, 30, 18)
     bean_hsv_high: tuple = (48, 255, 185)
+    # 面積・長さのピクセル閾値は全て 0.15mm/px 基準の値。実際の mm_per_pixel に
+    # 合わせて検出側が自動で倍率を掛ける (カメラを変えても書き換え不要)
     bean_min_area_px: int = 600     # 0.15mm/px で豆8mmは約2000px^2
     bean_max_area_px: int = 4500
     bean_min_diameter_mm: float = 5.2   # これより小さい検出は破片として捨てる
@@ -95,6 +123,33 @@ class G1DConfig:
     network_interface: str = "eth0"     # ロボットと繋ぐNIC (CALIBRATION)
     urdf_path: str | None = None        # IK用 URDF (CALIBRATION)
     wrist_frame: str | None = None
+    # 手首 (wrist_yaw_joint 原点) から道具先端 (TCP) までのオフセット [mm]、
+    # 手首ジョイント座標系で表す。未設定 (None) では実機を動かさない:
+    # 手首を皿の高さへ下ろすと道具が机に突き刺さるため (CALIBRATION)
+    tcp_offset_mm: tuple | None = None
+    # 先端の姿勢を保つ IK (6自由度)。False だと位置だけ合わせる (姿勢が流れる)
+    ik_orientation: bool = True
+    # IK で固定する腕以外の関節 (昇降カラム・腰など) の角度/位置。
+    # 実機の値と違うと全ての目標がずれる (CALIBRATION, lab_tools.py fk で確認)
+    ik_fixed_joints: dict = field(default_factory=dict)
+    # 皿座標 → ロボット基底座標。lab_tools.py teach-plates で作る JSON
+    # (models/plate_calibration.json) があれば起動時に読み込む。
+    # どちらも無い場合、実機は起動しない (基底座標の z=80mm は床付近)
+    plate_calibration_path: str | None = "models/plate_calibration.json"
+    plate_frame_is_base: bool = False   # 皿座標=基底座標と明示的に認める場合のみ True
+    # 関節速度・加速度の上限 (初回ラボは低速で。慣れたら上げる)
+    max_joint_vel_rad_s: float = 1.0
+    max_joint_acc_rad_s2: float = 6.0
+    speed_scale: float = 0.3            # 実機の全移動に掛ける速度倍率 (初回は0.3)
+    # 退避ポーズ (関節角 rad, 肩p/r/y, 肘, 手首r/p/y)。実機で教示して入れる (CALIBRATION)
+    home_q_right: tuple = (0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0)
+    home_q_left: tuple = (0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0)
+    # arm_sdk 有効中に「現在角で保持」する追加関節 (公式 arm7 例は腰 12,13,14 も送る)。
+    # 送らない関節は arm_sdk の重みが1のとき kp=0 になり脱力しうる
+    hold_extra_joints: tuple = (12, 13, 14)
+    # 道具先端がこれより下 (皿座標 z) へ行く指令は拒否する。None なら
+    # 皿の z から 3mm 下を床とする
+    z_floor_mm: float | None = None
 
 
 @dataclass
@@ -108,6 +163,23 @@ class ContestConfig:
     arm: ArmConfig = field(default_factory=ArmConfig)
     g1d: G1DConfig = field(default_factory=G1DConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
+
+
+def hand_config_for(side: str, base: HandConfig | None = None) -> HandConfig:
+    """腕ごとの HandConfig の複製を返す。
+
+    ハンド2台で1つの HandConfig を共有すると、両方が同じポート・
+    同じスレーブIDに繋ぎに行く (さらに probe_slave_id の書き換えが
+    相手側に漏れる)。両腕版は必ずこれで腕ごとに分ける。
+    """
+    import dataclasses
+
+    base = base or HandConfig()
+    cfg = dataclasses.replace(base)
+    if side == "left":
+        cfg.port = base.left_port
+        cfg.slave_id = base.left_slave_id
+    return cfg
 
 
 DEFAULT = ContestConfig()
