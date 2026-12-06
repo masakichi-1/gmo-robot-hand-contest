@@ -115,6 +115,10 @@ class CameraConfig:
     bean_min_area_px: int = 600     # 0.15mm/px で豆8mmは約2000px^2
     bean_max_area_px: int = 4500
     bean_min_diameter_mm: float = 5.2   # これより小さい検出は破片として捨てる
+    # 重なった豆の精緻化 (内部エッジでの分離 + 楕円当てはめ)。半分以上
+    # 重なる条件で漏れを約半分・位置誤差を約3割減らすが、検出1回が
+    # 約15ms → 約45〜80ms (x86) に増える。実写で偽のエッジが多ければ False
+    overlap_refine: bool = True
 
 
 @dataclass
